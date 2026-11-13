@@ -1,15 +1,24 @@
 from sqlalchemy.orm import Session
-from app.database.models import Conversation, Message
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from app.exceptions.custom_exceptions import DatabaseUnavailableError
+from app.database.models import (
+    User,
+    Conversation,
+    Message,
+    Document,
+)
 
 def create_conversation(
     db: Session,
     title: str,
+    user_id: int,
 ) -> Conversation:
     try:
-        conversation = Conversation(title=title)
+        conversation = Conversation(
+            title=title,
+            user_id=user_id,
+        )
 
         db.add(conversation)
         db.commit()
@@ -28,12 +37,19 @@ def create_conversation(
         db.rollback()
         raise
 
+
 def get_conversation(
     db: Session,
     conversation_id: int,
+    user_id: int,
 ) -> Conversation | None:
     try:
-        return db.get(Conversation, conversation_id)
+        statement = select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+        )
+
+        return db.scalar(statement)
 
     except OperationalError as exc:
         raise DatabaseUnavailableError(
@@ -70,15 +86,25 @@ def create_message(
         db.rollback()
         raise
         
+
+
 def get_messages(
     db: Session,
     conversation_id: int,
+    user_id: int,
 ) -> list[Message]:
     try:
         statement = (
             select(Message)
-            .where(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at.asc(), Message.id.asc())
+            .join(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+            )
+            .order_by(
+                Message.created_at.asc(),
+                Message.id.asc()
+            )
         )
 
         return list(db.scalars(statement).all())
@@ -88,10 +114,15 @@ def get_messages(
             "Failed to retrieve messages."
         ) from exc
 
-def get_conversations(db: Session) -> list[Conversation]:
+
+def get_conversations(
+    db: Session,
+    user_id: int,
+) -> list[Conversation]:
     try:
         statement = (
             select(Conversation)
+            .where(Conversation.user_id == user_id)
             .order_by(
                 Conversation.created_at.desc(),
                 Conversation.id.desc()
@@ -106,12 +137,18 @@ def get_conversations(db: Session) -> list[Conversation]:
         ) from exc
 
     
+
 def delete_conversation(
     db: Session,
     conversation_id: int,
+    user_id: int,
 ) -> bool:
     try:
-        conversation = get_conversation(db, conversation_id)
+        conversation = get_conversation(
+            db,
+            conversation_id,
+            user_id=user_id,
+        )
 
         if conversation is None:
             return False
@@ -137,9 +174,14 @@ def update_conversation_title(
     db: Session,
     conversation_id: int,
     new_title: str,
+    user_id: int,
 ) -> Conversation | None:
     try:
-        conversation = get_conversation(db, conversation_id)
+        conversation = get_conversation(
+            db,
+            conversation_id,
+            user_id=user_id,
+        )
 
         if conversation is None:
             return None
@@ -156,6 +198,147 @@ def update_conversation_title(
 
         raise DatabaseUnavailableError(
             "Failed to update conversation title."
+        ) from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+def get_user_by_email(
+    db: Session,
+    email: str,
+) -> User | None:
+    try:
+        statement = select(User).where(User.email == email)
+        return db.scalar(statement)
+
+    except OperationalError as exc:
+        raise DatabaseUnavailableError(
+            "Failed to retrieve user."
+        ) from exc
+
+
+def create_user(
+    db: Session,
+    email: str,
+    hashed_password: str,
+) -> User:
+    try:
+        user = User(
+            email=email,
+            hashed_password=hashed_password,
+        )
+
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        return user
+
+    except OperationalError as exc:
+        db.rollback()
+        raise DatabaseUnavailableError(
+            "Failed to create user."
+        ) from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+
+def create_document(
+    db: Session,
+    filename: str,
+    file_path: str,
+    file_type: str,
+    file_size: int,
+    user_id: int,
+) -> Document:
+    try:
+        document = Document(
+            filename=filename,
+            file_path=file_path,
+            file_type=file_type,
+            file_size=file_size,
+            status="uploaded",
+            user_id=user_id,
+        )
+
+        db.add(document)
+        db.commit()
+        db.refresh(document)
+
+        return document
+
+    except OperationalError as exc:
+        db.rollback()
+
+        raise DatabaseUnavailableError(
+            "Failed to create document."
+        ) from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+def get_documents_by_user(
+    db: Session,
+    user_id: int,
+) -> list[Document]:
+    """Retrieve all documents belonging to a user."""
+
+    try:
+        statement = (
+            select(Document)
+            .where(Document.user_id == user_id)
+            .order_by(Document.created_at.desc())
+        )
+
+        return list(db.scalars(statement).all())
+
+    except OperationalError as exc:
+        raise DatabaseUnavailableError(
+            "Failed to retrieve documents."
+        ) from exc
+
+
+def get_document_by_id(
+    db: Session,
+    document_id: int,
+    user_id: int,
+) -> Document | None:
+    """Retrieve a document only if it belongs to the user."""
+
+    try:
+        statement = select(Document).where(
+            Document.id == document_id,
+            Document.user_id == user_id,
+        )
+
+        return db.scalar(statement)
+
+    except OperationalError as exc:
+        raise DatabaseUnavailableError(
+            "Failed to retrieve document."
+        ) from exc
+
+
+def delete_document(
+    db: Session,
+    document: Document,
+) -> None:
+    """Delete a document metadata record."""
+
+    try:
+        db.delete(document)
+        db.commit()
+
+    except OperationalError as exc:
+        db.rollback()
+
+        raise DatabaseUnavailableError(
+            "Failed to delete document."
         ) from exc
 
     except Exception:

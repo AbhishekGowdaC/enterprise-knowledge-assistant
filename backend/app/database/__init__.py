@@ -1,2 +1,7 @@
 from app.database.base import Base
-from app.database.models import Conversation, Message
+from app.database.models import (
+    User,
+    Conversation,
+    Message,
+    Document,
+)

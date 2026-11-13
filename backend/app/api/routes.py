@@ -15,6 +15,8 @@ from app.exceptions.custom_exceptions import (
     VectorDatabaseUnavailableError,
     LLMServiceUnavailableError,
 )
+from app.core.dependencies import get_current_user
+from app.database.models import User
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,7 @@ def chat(
     payload: ChatRequest,
     request: Request,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Answer a question using the enterprise RAG pipeline."""
     logger.info("Received a new chat request")
@@ -35,11 +38,13 @@ def chat(
             conversation = crud.create_conversation(
                 db,
                 title=payload.question[:100],
+                user_id=current_user.id,
             )
         else:
             conversation = crud.get_conversation(
                 db,
                 payload.conversation_id,
+                user_id=current_user.id,
             )
 
             if conversation is None:
@@ -84,6 +89,10 @@ def chat(
             logger.info("Answer generation completed successfully")
         else:
             logger.info("No relevant context found. Returning abstention response.")
+
+        response = response.model_copy(
+            update={"conversation_id": conversation.id}
+        )
         # 4. Save assistant response
         crud.create_message(
             db,
@@ -122,18 +131,26 @@ def chat(
 def get_conversation_messages(
     conversation_id: int,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Retrieve messages for a conversation."""
+    """Retrieve messages for an authenticated user's conversation."""
 
-    conversation = crud.get_conversation(db, conversation_id)
+    conversation = crud.get_conversation(
+        db,
+        conversation_id,
+        user_id=current_user.id,
+    )
 
     if conversation is None:
         raise HTTPException(
             status_code=404,
             detail="Conversation not found.",
         )
-
-    return crud.get_messages(db, conversation_id)
+    return crud.get_messages(
+    db,
+    conversation_id,
+    user_id=current_user.id,
+)
 
 
 @router.get(
@@ -142,7 +159,38 @@ def get_conversation_messages(
 )
 def list_conversations(
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Retrieve all conversations, newest first."""
+    """Retrieve authenticated user's conversations, newest first."""
 
-    return crud.get_conversations(db)
+    return crud.get_conversations(
+        db,
+        user_id=current_user.id,
+    )
+
+
+
+
+@router.delete("/conversations/{conversation_id}")
+def remove_conversation(
+    conversation_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete an authenticated user's conversation and its messages."""
+
+    deleted = crud.delete_conversation(
+        db,
+        conversation_id,
+        user_id=current_user.id,
+    )
+
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found.",
+        )
+
+    return {
+        "message": "Conversation deleted successfully."
+    }

@@ -1,15 +1,36 @@
+# Environment variables and secrets
 .env
+.env.*
+!.env.example
+backend/.env
+frontend/.env
+frontend/.env.*
+
+# Python
 .venv/
+venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Uploaded documents
+backend/uploads/
+
+# Frontend dependencies and builds
+frontend/node_modules/
+frontend/dist/
+frontend/build/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+
 # Temporary backups
 *.bak
 *.backup
-*.pre_full_rag_test.bak
 
 # Generated evaluation results
 data/evaluation/results/
-
-# Python cache
-__pycache__/
+# Database backups
+*.dump

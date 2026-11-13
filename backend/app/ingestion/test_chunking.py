@@ -1,9 +1,14 @@
+
+from pathlib import Path
+
 from app.ingestion.parsers import parse_html
 from app.ingestion.chunking import chunk_records
 
+BASE_DIR = Path(__file__).resolve().parents[3]
+SAMPLE_FILE = BASE_DIR / "data" / "test_documents" / "sample.html"
 
 def test_chunking():
-    records = parse_html("../data/raw/sample.html")
+    records = parse_html(str(SAMPLE_FILE))
 
     chunks = chunk_records(
         records,

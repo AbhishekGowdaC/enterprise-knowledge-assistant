@@ -10,6 +10,7 @@ class Citation(BaseModel):
     chunk_index: int = Field(ge=0)
 
 
+
 class RAGResponse(BaseModel):
     """Validated response returned by the RAG generation pipeline."""
 
@@ -18,6 +19,11 @@ class RAGResponse(BaseModel):
     answer: str = Field(min_length=1)
     citations: list[Citation] = Field(default_factory=list)
     is_answerable: bool
+
+    conversation_id: int | None = Field(
+        default=None,
+        gt=0
+    )
 
     @model_validator(mode="after")
     def validate_response_consistency(self):

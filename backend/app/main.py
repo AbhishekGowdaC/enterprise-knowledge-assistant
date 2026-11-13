@@ -15,7 +15,10 @@ from app.exceptions.custom_exceptions import (
     LLMServiceUnavailableError,
     LLMConfigurationError,
 )
-
+from app.database.base import Base
+from app.database import User, Conversation, Message
+from app.api.auth import router as auth_router
+from fastapi.middleware.cors import CORSMiddleware
 from app.exceptions.handlers import (
     database_exception_handler,
     vector_database_exception_handler,
@@ -34,12 +37,16 @@ from app.generation.answer import (
 
 from app.retrieval.router import RetrievalRouter
 from app.api.routes import router as chat_router
+from app.api.documents import router as documents_router
 
+def initialize_database():
+    Base.metadata.create_all(bind=engine)
+    print("Database tables initialized successfully.")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     load_dotenv()
-
+    initialize_database()
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is missing from the project-root .env file.")
 
@@ -94,6 +101,17 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.include_router(auth_router)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 app.add_exception_handler(
     DatabaseUnavailableError,
     database_exception_handler,
@@ -114,7 +132,7 @@ app.add_exception_handler(
 )
 
 app.include_router(chat_router)
-
+app.include_router(documents_router)
 @app.get("/health")
 def health_check():
     return {
