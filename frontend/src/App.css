@@ -898,3 +898,265 @@
   opacity: 1;
   background: rgba(255, 80, 80, 0.15);
 }
+
+/* ================================= */
+/* DOCUMENTS                         */
+/* ================================= */
+
+.documents-page {
+  max-width: 850px;
+  margin: 0 auto;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 32px 20px;
+  text-align: center;
+  background: white;
+  border: 2px dashed #cbd5e1;
+  border-radius: 12px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.dropzone-active {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+
+.dropzone-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.dropzone-hint {
+  margin: 0 0 10px;
+  color: #64748b;
+  font-size: 14px;
+}
+
+.dropzone-button {
+  padding: 10px 20px;
+  border: none;
+  border-radius: 8px;
+  background: #2563eb;
+  color: white;
+}
+
+.dropzone-button:hover {
+  background: #1d4ed8;
+}
+
+.dropzone-button:focus-visible,
+.secondary-button:focus-visible,
+.danger-button:focus-visible,
+.link-button:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.upload-list,
+.document-list {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+}
+
+.upload-item {
+  padding: 12px 16px;
+  margin-bottom: 8px;
+  background: white;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.upload-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.upload-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.upload-percent {
+  color: #64748b;
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.upload-item progress {
+  width: 100%;
+  height: 8px;
+}
+
+.upload-error {
+  margin: 0;
+  font-size: 14px;
+}
+
+.link-button {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #2563eb;
+  font-size: 14px;
+}
+
+.documents-heading {
+  margin: 28px 0 0;
+}
+
+.documents-error {
+  margin: 16px 0 0;
+}
+
+.documents-empty {
+  margin: 16px 0 0;
+  color: #64748b;
+}
+
+.document-item {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  margin-bottom: 8px;
+  background: white;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.document-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.document-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.document-meta {
+  color: #64748b;
+  font-size: 13px;
+}
+
+.document-error {
+  margin-top: 4px;
+  color: #dc2626;
+  font-size: 13px;
+}
+
+.status-badge {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.status-processing {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.status-indexed {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.status-failed {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.document-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.secondary-button,
+.danger-button {
+  padding: 7px 12px;
+  border-radius: 7px;
+  background: white;
+  font-size: 14px;
+}
+
+.secondary-button {
+  border: 1px solid #cbd5e1;
+  color: #334155;
+}
+
+.danger-button {
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+}
+
+.secondary-button:hover:not(:disabled) {
+  background: #f1f5f9;
+}
+
+.danger-button:hover:not(:disabled) {
+  background: #fef2f2;
+}
+
+.secondary-button:disabled,
+.danger-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.documents-footer {
+  margin: 28px 0 0;
+}
+
+.documents-footer a {
+  color: #2563eb;
+}
+
+@media (max-width: 767px) {
+  .dropzone {
+    padding: 24px 16px;
+  }
+
+  .document-item {
+    flex-wrap: wrap;
+  }
+
+  .document-info {
+    flex-basis: 100%;
+  }
+
+  .document-actions {
+    margin-left: auto;
+  }
+}

@@ -1,11 +1,19 @@
 
 import uuid
 
+import logging
+
 from qdrant_client import QdrantClient, models
 
+from app.core.settings import (
+    QDRANT_COLLECTION as COLLECTION_NAME,
+    VECTOR_SIZE,
+)
+from app.retrieval.scope import OWNER_FIELD
 
-COLLECTION_NAME = "enterprise_documents"
-VECTOR_SIZE = 384
+
+logger = logging.getLogger(__name__)
+
 BATCH_SIZE = 64
 
 
@@ -33,6 +41,7 @@ def ensure_collection(client: QdrantClient):
                 "Collection must use cosine distance."
             )
 
+        ensure_payload_indexes(client)
         return
 
     client.create_collection(
@@ -42,6 +51,33 @@ def ensure_collection(client: QdrantClient):
             distance=models.Distance.COSINE,
         ),
     )
+
+    ensure_payload_indexes(client)
+
+
+def ensure_payload_indexes(client: QdrantClient) -> None:
+    """
+    Index the fields used by per-user filters.
+
+    Creating an index that already exists is harmless. A failure here only
+    costs query speed, never correctness, so it is logged and not raised.
+    """
+    for field, schema in (
+        (OWNER_FIELD, models.PayloadSchemaType.INTEGER),
+        ("document_id", models.PayloadSchemaType.INTEGER),
+    ):
+        try:
+            client.create_payload_index(
+                collection_name=COLLECTION_NAME,
+                field_name=field,
+                field_schema=schema,
+            )
+        except Exception:
+            logger.warning(
+                "Could not create payload index on %r.",
+                field,
+                exc_info=True,
+            )
 
 
 def index_document_chunks(
@@ -82,6 +118,9 @@ def index_document_chunks(
         payload = {
             "user_id": user_id,
             "document_id": document_id,
+            # `source` is the field retrieval reads and citations display.
+            # It must be the original filename, not the stored UUID name.
+            "source": filename,
             "filename": filename,
             "chunk_index": chunk_index,
             "text": chunk["text"],

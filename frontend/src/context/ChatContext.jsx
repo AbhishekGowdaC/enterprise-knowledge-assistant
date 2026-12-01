@@ -107,7 +107,9 @@ export function ChatProvider({ children }) {
       const messages = data.map((message) => ({
         id: message.id,
         text: message.content,
-        sender: message.role === 'user' ? 'user' : 'assistant'
+        sender: message.role === 'user' ? 'user' : 'assistant',
+        citations: message.citations || [],
+        isAnswerable: message.is_answerable ?? true
       }))
 
       setConversations((prev) =>

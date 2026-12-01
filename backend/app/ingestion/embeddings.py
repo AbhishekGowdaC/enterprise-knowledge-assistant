@@ -3,8 +3,10 @@ from sentence_transformers import SentenceTransformer
 import numpy as np
 
 
-MODEL_NAME = "BAAI/bge-small-en-v1.5"
-EXPECTED_VECTOR_SIZE = 384
+from app.core.settings import (
+    EMBEDDING_MODEL as MODEL_NAME,
+    VECTOR_SIZE as EXPECTED_VECTOR_SIZE,
+)
 
 
 def load_embedding_model():

@@ -116,6 +116,10 @@ function Sidebar() {
         </div>
 
         <div className="sidebar-footer">
+          <Link to="/documents" onClick={() => setIsOpen(false)}>
+            My Documents
+          </Link>
+
           <Link to="/settings" onClick={() => setIsOpen(false)}>
             Settings
           </Link>

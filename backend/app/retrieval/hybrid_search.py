@@ -10,9 +10,15 @@ from qdrant_client.http.exceptions import (
 )
 
 from app.exceptions.custom_exceptions import VectorDatabaseUnavailableError
-QDRANT_URL = "http://localhost:6333"
-COLLECTION_NAME = "enterprise_documents_expanded"
-EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+from app.core.settings import (
+    EMBEDDING_MODEL,
+    HOTLINE_BONUS_ENABLED,
+    QDRANT_API_KEY,
+    QDRANT_COLLECTION as COLLECTION_NAME,
+    QDRANT_URL,
+)
+from app.retrieval.scope import visible_to
+
 
 TOP_K = 5
 CANDIDATE_K = 30          # per-retriever candidate pool (was 10)
@@ -68,15 +74,63 @@ def compile_exact_patterns(tokens: list[str]) -> list[re.Pattern]:
     ]
 
 
-def load_chunks(client: QdrantClient) -> list[dict]:
-    """Load indexed document chunks and metadata from Qdrant."""
+def _collection_missing(exc: Exception) -> bool:
+    """True when Qdrant says the collection does not exist yet (HTTP 404)."""
+    return isinstance(exc, ApiException) and getattr(exc, "status_code", None) == 404
+
+
+def source_of(payload: dict) -> str:
+    """Display name of a chunk's document, tolerating older payloads."""
+    return payload.get("source") or payload.get("filename") or "unknown"
+
+
+def visible_chunk_count(client: QdrantClient, user_id: int | None = None) -> int:
+    """Number of chunks the user may see. Used to detect a stale keyword index."""
+    try:
+        return client.count(
+            collection_name=COLLECTION_NAME,
+            count_filter=visible_to(user_id),
+            exact=True,
+        ).count
+
+    except (
+        httpx.ConnectError,
+        httpx.TimeoutException,
+        httpx.NetworkError,
+        ResponseHandlingException,
+    ) as exc:
+        raise VectorDatabaseUnavailableError(
+            "Unable to count document chunks in Qdrant."
+        ) from exc
+
+    except ApiException as exc:
+        # A fresh install has no collection until something is indexed.
+        if _collection_missing(exc):
+            return 0
+
+        raise VectorDatabaseUnavailableError(
+            "Qdrant rejected the chunk count request."
+        ) from exc
+
+
+def load_chunks(
+    client: QdrantClient,
+    user_id: int | None = None,
+) -> list[dict]:
+    """
+    Load the chunks visible to a user (shared chunks plus their own).
+
+    With ``user_id=None`` only shared chunks are returned.
+    """
     chunks = []
     offset = None
+    scope = visible_to(user_id)
 
     try:
         while True:
             points, next_offset = client.scroll(
                 collection_name=COLLECTION_NAME,
+                scroll_filter=scope,
                 limit=100,
                 offset=offset,
                 with_payload=True,
@@ -91,7 +145,7 @@ def load_chunks(client: QdrantClient) -> list[dict]:
                     chunks.append({
                         "id": str(point.id),
                         "text": text,
-                        "source": payload.get("source", "unknown"),
+                        "source": source_of(payload),
                         "chunk_index": payload.get("chunk_index", -1),
                     })
 
@@ -100,7 +154,6 @@ def load_chunks(client: QdrantClient) -> list[dict]:
 
             offset = next_offset
 
-    
     except (
         httpx.ConnectError,
         httpx.TimeoutException,
@@ -110,6 +163,16 @@ def load_chunks(client: QdrantClient) -> list[dict]:
         raise VectorDatabaseUnavailableError(
             "Unable to retrieve document chunks from Qdrant."
         ) from exc
+
+    except ApiException as exc:
+        # A fresh install has no collection until something is indexed.
+        if _collection_missing(exc):
+            return []
+
+        raise VectorDatabaseUnavailableError(
+            "Qdrant rejected the chunk listing request."
+        ) from exc
+
     return chunks
 
 
@@ -117,8 +180,14 @@ def dense_search(
     question: str,
     model: SentenceTransformer,
     client: QdrantClient,
+    user_id: int | None = None,
 ) -> list[dict]:
-    """Retrieve chunks using semantic embedding similarity."""
+    """
+    Retrieve chunks using semantic embedding similarity.
+
+    Only chunks visible to ``user_id`` (shared chunks plus the user's own)
+    are searched. ``user_id=None`` searches shared chunks only.
+    """
     query_vector = model.encode(
         question,
         normalize_embeddings=True,
@@ -128,6 +197,7 @@ def dense_search(
         response = client.query_points(
             collection_name=COLLECTION_NAME,
             query=query_vector,
+            query_filter=visible_to(user_id),
             limit=CANDIDATE_K,
             with_payload=True,
         )
@@ -142,6 +212,15 @@ def dense_search(
             "Unable to perform semantic search in Qdrant."
         ) from exc
 
+    except ApiException as exc:
+        # A fresh install has no collection until something is indexed.
+        if _collection_missing(exc):
+            return []
+
+        raise VectorDatabaseUnavailableError(
+            "Qdrant rejected the semantic search request."
+        ) from exc
+
     results = []
 
     for point in response.points:
@@ -154,7 +233,7 @@ def dense_search(
         results.append({
             "id": str(point.id),
             "text": text,
-            "source": payload.get("source", "unknown"),
+            "source": source_of(payload),
             "chunk_index": payload.get("chunk_index", -1),
             "dense_score": float(point.score),
         })
@@ -297,7 +376,7 @@ def reciprocal_rank_fusion(
             item["exact_match_bonus"] = EXACT_MATCH_BONUS
             item["rrf_score"] += EXACT_MATCH_BONUS
 
-            if HOTLINE_RE.search(text):
+            if HOTLINE_BONUS_ENABLED and HOTLINE_RE.search(text):
                 item["hotline_context_bonus"] = HOTLINE_CONTEXT_BONUS
                 item["rrf_score"] += HOTLINE_CONTEXT_BONUS
 
@@ -321,7 +400,7 @@ def print_ranked(title: str, results: list[dict], score_key: str) -> None:
 
 
 def main():
-    client = QdrantClient(url=QDRANT_URL)
+    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
 
     try:
         chunks = load_chunks(client)

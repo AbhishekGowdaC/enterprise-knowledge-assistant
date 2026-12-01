@@ -88,6 +88,80 @@ def create_message(
         
 
 
+def create_exchange(
+    db: Session,
+    conversation_id: int,
+    question: str,
+    answer: str,
+    citations: list[dict] | None = None,
+    is_answerable: bool | None = None,
+) -> tuple[Message, Message]:
+    """
+    Save a question and its answer in one transaction.
+
+    Either both messages are stored or neither is, so a failure can never
+    leave a question without an answer in the conversation.
+    """
+    try:
+        user_message = Message(
+            conversation_id=conversation_id,
+            role="user",
+            content=question,
+        )
+        assistant_message = Message(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=answer,
+            citations=citations,
+            is_answerable=is_answerable,
+        )
+
+        db.add_all([user_message, assistant_message])
+        db.commit()
+        db.refresh(user_message)
+        db.refresh(assistant_message)
+
+        return user_message, assistant_message
+
+    except OperationalError as exc:
+        db.rollback()
+
+        raise DatabaseUnavailableError(
+            "Failed to save messages."
+        ) from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def get_recent_messages(
+    db: Session,
+    conversation_id: int,
+    user_id: int,
+    limit: int,
+) -> list[Message]:
+    """The last ``limit`` messages of a user's conversation, oldest first."""
+    try:
+        statement = (
+            select(Message)
+            .join(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+            )
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(limit)
+        )
+
+        return list(reversed(db.scalars(statement).all()))
+
+    except OperationalError as exc:
+        raise DatabaseUnavailableError(
+            "Failed to retrieve messages."
+        ) from exc
+
+
 def get_messages(
     db: Session,
     conversation_id: int,
@@ -254,6 +328,7 @@ def create_document(
     file_type: str,
     file_size: int,
     user_id: int,
+    status: str = "uploaded",
 ) -> Document:
     try:
         document = Document(
@@ -261,7 +336,7 @@ def create_document(
             file_path=file_path,
             file_type=file_type,
             file_size=file_size,
-            status="uploaded",
+            status=status,
             user_id=user_id,
         )
 

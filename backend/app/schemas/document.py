@@ -10,6 +10,7 @@ class DocumentResponse(BaseModel):
     file_type: str
     file_size: int
     status: str
+    error_message: str | None = None
     user_id: int
     created_at: datetime
 

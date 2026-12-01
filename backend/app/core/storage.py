@@ -61,7 +61,7 @@ async def save_uploaded_file(
 
                 if total_size > MAX_FILE_SIZE:
                     raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        status_code=413,
                         detail="Maximum file size is 10 MB.",
                     )
 

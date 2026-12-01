@@ -10,6 +10,7 @@ import Login from './pages/Login'
 import Register from './pages/Register'
 import Chat from './pages/Chat'
 import Settings from './pages/Settings'
+import Documents from './pages/Documents'
 import { useEffect } from 'react'
 import { testBackend } from './services/chatService'
 
@@ -30,6 +31,7 @@ function App() {
 
             <Route element={<ProtectedRoute />}>
               <Route path="/chat" element={<Chat />} />
+              <Route path="/documents" element={<Documents />} />
               <Route path="/settings" element={<Settings />} />
             </Route>
 

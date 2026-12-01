@@ -1,4 +1,3 @@
-
 from qdrant_client import QdrantClient
 
 COLLECTION_NAME = "enterprise_documents"
