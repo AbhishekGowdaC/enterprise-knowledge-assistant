@@ -2,6 +2,8 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    JSON,
+    Boolean,
     DateTime,
     String,
     ForeignKey,
@@ -113,6 +115,19 @@ class Message(Base):
         nullable=False,
     )
 
+    # Assistant messages keep the sources they cited so a reloaded
+    # conversation looks the same as it did live. Both are NULL for user
+    # messages and for messages saved before these columns existed.
+    citations: Mapped[list | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
+    is_answerable: Mapped[bool | None] = mapped_column(
+        Boolean,
+        nullable=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -158,6 +173,12 @@ class Document(Base):
         default="uploaded",
         nullable=False,
         index=True,
+    )
+
+    # Why indexing failed, in words that are safe to show the user.
+    error_message: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
     )
 
     user_id: Mapped[int] = mapped_column(

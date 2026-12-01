@@ -1,6 +1,8 @@
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.rag_response import Citation
+
 
 class MessageCreate(BaseModel):
     role: str = Field(pattern="^(user|assistant)$")
@@ -12,6 +14,8 @@ class MessageResponse(BaseModel):
     conversation_id: int
     role: str
     content: str
+    citations: list[Citation] | None = None
+    is_answerable: bool | None = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)

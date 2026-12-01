@@ -1,8 +1,9 @@
-
-from pathlib import Path
+import logging
+from pathlib import Path, PurePosixPath
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     HTTPException,
@@ -10,11 +11,12 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
-from app.database.connection import get_db
+from app.database.connection import SessionLocal, get_db
 from app.database import crud
-from app.database.models import User
+from app.database.models import Document, User
 from app.core.dependencies import get_current_user
 from app.core.storage import (
     save_uploaded_file,
@@ -22,14 +24,16 @@ from app.core.storage import (
 )
 from app.schemas.document import DocumentResponse
 
-from app.ingestion.parsers import parse_document
-from app.ingestion.chunking import chunk_records
-from app.ingestion.embeddings import generate_embeddings
-from app.ingestion.qdrant_indexer import (
-    index_document_chunks,
-    delete_document_vectors,
-    delete_stale_document_vectors,
+from app.ingestion.pipeline import (
+    PROCESSING,
+    is_busy,
+    run_ingestion_job,
 )
+from app.ingestion.qdrant_indexer import delete_document_vectors
+
+logger = logging.getLogger(__name__)
+
+MAX_DISPLAY_NAME_LENGTH = 255
 
 router = APIRouter(
     prefix="/api/v1/documents",
@@ -37,114 +41,122 @@ router = APIRouter(
 )
 
 
+def _display_name(raw_filename: str) -> str:
+    """The filename as shown to users: no directories, no control characters."""
+
+    name = PurePosixPath(raw_filename.replace("\\", "/")).name.strip()
+    name = "".join(ch for ch in name if ch.isprintable()) or "document"
+
+    if len(name) > MAX_DISPLAY_NAME_LENGTH:
+        suffix = Path(name).suffix
+        name = name[: MAX_DISPLAY_NAME_LENGTH - len(suffix)] + suffix
+
+    return name
+
+
+def _get_owned_document(
+    db: Session,
+    document_id: int,
+    user_id: int,
+) -> Document:
+    document = crud.get_document_by_id(
+        db=db,
+        document_id=document_id,
+        user_id=user_id,
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    return document
+
+
+def _schedule_indexing(
+    background_tasks: BackgroundTasks,
+    request: Request,
+    document: Document,
+    user: User,
+    replace_existing: bool,
+) -> None:
+    background_tasks.add_task(
+        run_ingestion_job,
+        document.id,
+        user.id,
+        request.app.state.embedding_model,
+        request.app.state.qdrant,
+        request.app.state.retriever,
+        SessionLocal,
+        replace_existing,
+    )
+
+
 @router.post(
     "/upload",
     response_model=DocumentResponse,
-    status_code=status.HTTP_201_CREATED,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def upload_document(
     request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """
+    Accept a file and index it in the background.
+
+    Returns 202 with the document in ``processing`` state. Poll
+    ``GET /api/v1/documents/{id}`` (or the list) until it is ``indexed`` or
+    ``failed``.
+    """
+
     if not file.filename:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Filename is required.",
         )
 
-    extension = Path(file.filename).suffix.lower()
+    display_name = _display_name(file.filename)
+    extension = Path(display_name).suffix.lower()
 
     file_path, file_size = await save_uploaded_file(file)
 
-    document = None
-
     try:
-        # 1. Validate uploaded file
-        validate_file_content(file_path, extension)
+        # Both calls do blocking I/O, so keep them off the event loop.
+        await run_in_threadpool(
+            validate_file_content,
+            file_path,
+            extension,
+        )
 
-        # 2. Create document record in PostgreSQL
-        document = crud.create_document(
+        document = await run_in_threadpool(
+            crud.create_document,
             db=db,
-            filename=Path(file.filename).name,
+            filename=display_name,
             file_path=str(file_path.resolve()),
             file_type=extension.lstrip("."),
             file_size=file_size,
             user_id=current_user.id,
+            status=PROCESSING,
         )
 
-        document.status = "processing"
-        db.commit()
-        db.refresh(document)
-
-        # 3. Extract text
-        records = parse_document(str(file_path))
-
-        if not records:
-            raise ValueError(
-                "No extractable text found in the document."
-            )
-
-        # 4. Split extracted text into chunks
-        chunks = chunk_records(records)
-
-        if not chunks:
-            raise ValueError(
-                "No text chunks were generated."
-            )
-
-        # 5. Generate embeddings using the shared model
-        embedding_model = request.app.state.embedding_model
-
-        embedded_chunks = generate_embeddings(
-            chunks,
-            embedding_model,
-        )
-
-        # 6. Store vectors in Qdrant
-        qdrant = request.app.state.qdrant
-
-        indexed_count = index_document_chunks(
-            client=qdrant,
-            embedded_chunks=embedded_chunks,
-            user_id=current_user.id,
-            document_id=document.id,
-            filename=document.filename,
-        )
-
-        if indexed_count != len(embedded_chunks):
-            raise RuntimeError(
-                "Not all document chunks were indexed."
-            )
-
-        # 7. Update PostgreSQL status
-        document.status = "indexed"
-        db.commit()
-        db.refresh(document)
-
-        return document
-
-    except HTTPException:
-        if document is None:
-            file_path.unlink(missing_ok=True)
-        else:
-            document.status = "failed"
-            db.commit()
+    except Exception:
+        file_path.unlink(missing_ok=True)
         raise
 
-    except Exception as exc:
-        if document is None:
-            file_path.unlink(missing_ok=True)
-        else:
-            db.rollback()
-            document.status = "failed"
-            db.commit()
+    _schedule_indexing(
+        background_tasks,
+        request,
+        document,
+        current_user,
+        replace_existing=False,
+    )
 
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Document processing failed: {str(exc)}",
-        ) from exc
+    return document
+
 
 @router.get(
     "/",
@@ -154,12 +166,11 @@ def list_documents(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    documents = crud.get_documents_by_user(
+    return crud.get_documents_by_user(
         db=db,
         user_id=current_user.id,
     )
 
-    return documents
 
 @router.get(
     "/{document_id}",
@@ -170,19 +181,8 @@ def get_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    document = crud.get_document_by_id(
-        db=db,
-        document_id=document_id,
-        user_id=current_user.id,
-    )
+    return _get_owned_document(db, document_id, current_user.id)
 
-    if document is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
-        )
-
-    return document
 
 @router.delete(
     "/{document_id}",
@@ -194,23 +194,17 @@ def delete_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    # 1. Verify document ownership
-    document = crud.get_document_by_id(
-        db=db,
-        document_id=document_id,
-        user_id=current_user.id,
-    )
+    document = _get_owned_document(db, document_id, current_user.id)
 
-    if document is None:
+    if is_busy(document):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This document is still being processed. "
+                   "Try again in a moment.",
         )
 
-    # Preserve the file path before deleting the database record
     file_path = Path(document.file_path)
 
-    # 2. Delete document vectors from Qdrant
     try:
         delete_document_vectors(
             client=request.app.state.qdrant,
@@ -218,128 +212,61 @@ def delete_document(
             user_id=current_user.id,
         )
     except Exception as exc:
+        logger.exception("Could not delete vectors for document %s", document_id)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to delete document vectors.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not remove the document from the search index. "
+                   "Please try again.",
         ) from exc
 
-    crud.delete_document(
-        db=db,
-        document=document,
-    )
+    crud.delete_document(db=db, document=document)
+    request.app.state.retriever.invalidate(current_user.id)
 
     try:
         file_path.unlink(missing_ok=True)
-    except OSError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Document was removed from the database, "
-                   "but its physical file could not be deleted.",
-        ) from exc
+    except OSError:
+        # The record and vectors are gone, so the document is deleted as far
+        # as the user is concerned. A leftover file is only wasted disk.
+        logger.warning("Could not delete stored file %s", file_path, exc_info=True)
 
 
 @router.post(
     "/{document_id}/reindex",
     response_model=DocumentResponse,
-    status_code=status.HTTP_200_OK,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 def reindex_document(
     document_id: int,
     request: Request,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    # 1. Verify document ownership
-    document = crud.get_document_by_id(
-        db=db,
-        document_id=document_id,
-        user_id=current_user.id,
-    )
+    document = _get_owned_document(db, document_id, current_user.id)
 
-    if document is None:
+    if is_busy(document):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This document is already being processed.",
         )
 
-    file_path = Path(document.file_path)
-
-    # 2. Verify physical file exists
-    if not file_path.is_file():
+    if not Path(document.file_path).is_file():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Stored document file not found.",
         )
 
-    try:
-        # 3. Update status
-        document.status = "processing"
-        db.commit()
-        db.refresh(document)
+    document.status = PROCESSING
+    document.error_message = None
+    db.commit()
+    db.refresh(document)
 
-        # 4. Extract text
-        records = parse_document(str(file_path))
+    _schedule_indexing(
+        background_tasks,
+        request,
+        document,
+        current_user,
+        replace_existing=True,
+    )
 
-        if not records:
-            raise ValueError("No extractable text found.")
-
-        # 5. Generate chunks
-        chunks = chunk_records(records)
-
-        if not chunks:
-            raise ValueError("No chunks generated.")
-
-        # 6. Generate embeddings
-        embedding_model = request.app.state.embedding_model
-
-        embedded_chunks = generate_embeddings(
-            chunks,
-            embedding_model,
-        )
-
-        # 7. Upsert new vectors
-        qdrant = request.app.state.qdrant
-
-        indexed_count = index_document_chunks(
-            client=qdrant,
-            embedded_chunks=embedded_chunks,
-            user_id=current_user.id,
-            document_id=document.id,
-            filename=document.filename,
-        )
-
-        if indexed_count != len(embedded_chunks):
-            raise RuntimeError("Incomplete vector indexing.")
-
-        # 8. Remove stale vectors
-        delete_stale_document_vectors(
-            client=qdrant,
-            document_id=document.id,
-            user_id=current_user.id,
-            keep_chunk_count=len(embedded_chunks),
-        )
-
-        # 9. Update status
-        document.status = "indexed"
-        db.commit()
-        db.refresh(document)
-
-        return document
-
-    except Exception as exc:
-        db.rollback()
-
-        document = crud.get_document_by_id(
-            db=db,
-            document_id=document_id,
-            user_id=current_user.id,
-        )
-
-        if document is not None:
-            document.status = "failed"
-            db.commit()
-
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Document reindexing failed: {str(exc)}",
-        ) from exc
+    return document

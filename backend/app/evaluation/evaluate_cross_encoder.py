@@ -295,7 +295,6 @@ def main():
                 f"R={summary[f'mean_recall_at_{k}']:.4f} | "
                 f"MRR={summary[f'mean_mrr_at_{k}']:.4f}"
             )
-
     print("\nSaved benchmark results to:", OUTPUT_DIR)
 
 

@@ -17,6 +17,7 @@ from app.exceptions.custom_exceptions import (
 )
 from app.database.base import Base
 from app.database import User, Conversation, Message
+from app.database.migrations import apply_light_migrations
 from app.api.auth import router as auth_router
 from fastapi.middleware.cors import CORSMiddleware
 from app.exceptions.handlers import (
@@ -27,13 +28,19 @@ from app.exceptions.handlers import (
 
 )
 
-from app.generation.answer import (
+from app.core.settings import (
+    CORS_ORIGINS,
     EMBEDDING_MODEL,
-    GROQ_API_KEY,
     MIN_SIMILARITY,
+    QDRANT_API_KEY,
+    QDRANT_URL,
+)
+from app.generation.answer import (
+    GROQ_API_KEY,
     MODEL_NAME,
     RETRIEVAL_MODE,
 )
+from app.ingestion.qdrant_indexer import ensure_collection
 
 from app.retrieval.router import RetrievalRouter
 from app.api.routes import router as chat_router
@@ -41,6 +48,9 @@ from app.api.documents import router as documents_router
 
 def initialize_database():
     Base.metadata.create_all(bind=engine)
+    added = apply_light_migrations(engine)
+    if added:
+        print(f"Database upgraded: added {', '.join(added)}.")
     print("Database tables initialized successfully.")
 
 @asynccontextmanager
@@ -61,7 +71,19 @@ async def lifespan(app: FastAPI):
         embedding_model = SentenceTransformer(EMBEDDING_MODEL)
 
         print("Connecting to Qdrant...")
-        qdrant = QdrantClient(url="http://localhost:6333")
+        qdrant = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+
+        try:
+            # Creates the collection and its payload indexes on first run.
+            ensure_collection(qdrant)
+        except ValueError:
+            # The collection exists but with the wrong vector settings.
+            # Starting anyway would corrupt results, so fail loudly.
+            raise
+        except Exception as exc:
+            # Qdrant may still be starting. The app can serve requests and
+            # /ready will report the problem; indexing retries on first use.
+            print(f"Warning: could not prepare the Qdrant collection: {exc}")
 
         print("Initializing Groq client...")
         groq_client = Groq(api_key=GROQ_API_KEY)
@@ -104,10 +126,7 @@ app = FastAPI(
 app.include_router(auth_router)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173"
-    ],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

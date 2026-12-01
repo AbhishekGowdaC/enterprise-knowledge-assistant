@@ -2,6 +2,7 @@
 import re
 import os
 import json
+import logging
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -12,14 +13,25 @@ from groq import (
     InternalServerError,
     AuthenticationError,
 )
+from pydantic import ValidationError
 from qdrant_client import QdrantClient
 from sentence_transformers import SentenceTransformer
+from app.core.settings import (
+    EMBEDDING_MODEL,
+    LEGACY_COLLECTION,
+    MIN_SIMILARITY,
+    QDRANT_API_KEY,
+    QDRANT_URL,
+)
 from app.retrieval.router import RetrievalRouter
 from app.schemas.rag_response import Citation, RAGResponse
 from app.exceptions.custom_exceptions import (
     LLMServiceUnavailableError,
     LLMConfigurationError,
 )
+
+logger = logging.getLogger(__name__)
+
 # Load environment variables from project root
 BASE_DIR = Path(__file__).resolve().parents[3]
 load_dotenv(BASE_DIR / ".env")
@@ -28,18 +40,28 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 MODEL_NAME = os.getenv("GROQ_MODEL")
 RETRIEVAL_MODE = os.getenv("RETRIEVAL_MODE", "dense").strip().lower()
 
-COLLECTION_NAME = "enterprise_documents"
-EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
-MIN_SIMILARITY = 0.45
+# Only the legacy dense baseline below (retrieve_context) uses this
+# collection. The API retrieves through RetrievalRouter, which reads
+# settings.QDRANT_COLLECTION, the same collection uploads are indexed into.
+COLLECTION_NAME = LEGACY_COLLECTION
 
 ABSTENTION = (
     "I don't have enough information in the available documents "
     "to answer that question."
 )
 
+# Characters of each earlier message shown to the question rewriter.
+HISTORY_CHAR_LIMIT = 600
+MAX_STANDALONE_QUESTION_CHARS = 500
+
 
 def retrieve_context(question, embedding_model, qdrant):
-    """Retrieve relevant document chunks from Qdrant."""
+    """
+    Legacy dense-only baseline over the original three-PDF collection.
+
+    Kept for the evaluation scripts. It is not user-scoped and the API
+    does not use it; chat goes through RetrievalRouter instead.
+    """
 
     query_vector = embedding_model.encode(
         question,
@@ -140,12 +162,12 @@ def validate_citations(citations, context_parts):
     return True, "All citations match retrieved context."
 
 
-def generate_answer(question, context_parts, groq_client):
-    """Generate, validate, and return a structured RAG response."""
+def build_answer_prompt(question, context_parts):
+    """Build the grounded-answer prompt for the LLM."""
 
     context = "\n\n".join(context_parts)
 
-    prompt = f"""
+    return f"""
 You are a document-grounded question-answering assistant.
 
 Answer using only facts explicitly supported by the supplied context.
@@ -192,19 +214,22 @@ USER QUESTION:
 {question}
 """
 
+
+def _complete(groq_client, prompt, *, max_tokens, json_mode):
+    """Call the LLM and translate provider errors into app exceptions."""
+
+    request = {
+        "model": MODEL_NAME,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": max_tokens,
+    }
+
+    if json_mode:
+        request["response_format"] = {"type": "json_object"}
+
     try:
-        response = groq_client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
-            temperature=0,
-            max_tokens=1024,
-            response_format={"type": "json_object"},
-        )
+        response = groq_client.chat.completions.create(**request)
 
     except AuthenticationError as exc:
         raise LLMConfigurationError(
@@ -218,7 +243,12 @@ USER QUESTION:
         raise LLMServiceUnavailableError(
             "Unable to generate an answer using the LLM provider."
         ) from exc
-    raw_output = (response.choices[0].message.content or "").strip()
+
+    return (response.choices[0].message.content or "").strip()
+
+
+def _parse_and_validate(raw_output, context_parts, *, canonical_abstention):
+    """Parse the model output and check it against the retrieved context."""
 
     if not raw_output:
         raise RuntimeError("Groq returned an empty response.")
@@ -233,12 +263,21 @@ USER QUESTION:
     result = RAGResponse.model_validate(payload)
 
     if not result.is_answerable:
-        if result.answer != ABSTENTION:
-            raise RuntimeError(
-                "Unanswerable response did not use the exact abstention message."
+        if result.answer == ABSTENTION:
+            return result
+
+        if canonical_abstention:
+            # The model declined to answer but reworded the message.
+            # The meaning is the same, so use the canonical wording.
+            return RAGResponse(
+                answer=ABSTENTION,
+                citations=[],
+                is_answerable=False,
             )
 
-        return result
+        raise RuntimeError(
+            "Unanswerable response did not use the exact abstention message."
+        )
 
     valid, message = validate_citations(
         result.citations,
@@ -249,6 +288,117 @@ USER QUESTION:
         raise RuntimeError(f"Citation validation failed: {message}")
 
     return result
+
+
+def generate_answer(
+    question,
+    context_parts,
+    groq_client,
+    *,
+    max_attempts=1,
+    fallback_to_abstention=False,
+):
+    """
+    Generate, validate, and return a structured RAG response.
+
+    By default this is strict: any malformed or unverifiable model output
+    raises, which is what the evaluation scripts rely on to count generation
+    errors. The API passes ``max_attempts=2, fallback_to_abstention=True``
+    so a single bad completion is retried, and a persistent one becomes a
+    safe abstention instead of an error page. Provider outages and
+    configuration errors are never swallowed either way.
+    """
+
+    prompt = build_answer_prompt(question, context_parts)
+    last_error = None
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        raw_output = _complete(
+            groq_client,
+            prompt,
+            max_tokens=1024,
+            json_mode=True,
+        )
+
+        try:
+            return _parse_and_validate(
+                raw_output,
+                context_parts,
+                canonical_abstention=fallback_to_abstention,
+            )
+
+        except (RuntimeError, ValidationError) as exc:
+            last_error = exc
+            logger.warning(
+                "Attempt %d/%d returned an unusable answer: %s",
+                attempt,
+                max_attempts,
+                exc,
+            )
+
+    if fallback_to_abstention:
+        return RAGResponse(
+            answer=ABSTENTION,
+            citations=[],
+            is_answerable=False,
+        )
+
+    raise last_error
+
+
+def condense_question(question, history, groq_client):
+    """
+    Rewrite a follow-up question as a standalone question.
+
+    ``history`` is a list of {"role", "content"} dicts, oldest first. With
+    no history the question is returned unchanged. Any failure also returns
+    the original question: retrieval then simply behaves as it did before,
+    and the answer step reports real provider errors.
+    """
+
+    if not history:
+        return question
+
+    lines = []
+
+    for message in history:
+        speaker = "User" if message["role"] == "user" else "Assistant"
+        content = " ".join(message["content"].split())
+        lines.append(f"{speaker}: {content[:HISTORY_CHAR_LIMIT]}")
+
+    prompt = (
+        "Rewrite the follow-up question so it can be understood without "
+        "the conversation. Replace pronouns and omitted subjects with the "
+        "specifics they refer to. If the question is already standalone, "
+        "return it unchanged. Do not answer it. Output only the rewritten "
+        "question on a single line.\n\n"
+        "CONVERSATION:\n" + "\n".join(lines) + "\n\n"
+        f"FOLLOW-UP QUESTION:\n{question}"
+    )
+
+    try:
+        rewritten = _complete(
+            groq_client,
+            prompt,
+            max_tokens=120,
+            json_mode=False,
+        )
+    except Exception:
+        logger.warning(
+            "Could not rewrite follow-up question; using it as written.",
+            exc_info=True,
+        )
+        return question
+
+    rewritten = next(
+        (line.strip() for line in rewritten.splitlines() if line.strip()),
+        "",
+    ).strip("\"' ")
+
+    if not rewritten or len(rewritten) > MAX_STANDALONE_QUESTION_CHARS:
+        return question
+
+    return rewritten
 
 
 def main():
@@ -271,7 +421,7 @@ def main():
         return
 
     embedding_model = SentenceTransformer(EMBEDDING_MODEL)
-    qdrant = QdrantClient(url="http://localhost:6333")
+    qdrant = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
     groq_client = Groq(api_key=GROQ_API_KEY)
 
     try:
